@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-time (and safe to re-run) hardening and setup of a fresh Ubuntu VPS for Splitter.
 #
-#   sudo deploy/setup-server.sh splitter.info
+#   sudo deploy/setup-server.sh splitter.jachar.dk
 #
 # Before running: make sure you can log in with an SSH key, because password
 # login is disabled by this script.
@@ -84,11 +84,14 @@ systemctl enable splitter.service splitter-backup.timer >/dev/null 2>&1
 systemctl start splitter-backup.timer
 
 echo "==> Caddy (HTTPS reverse proxy for $DOMAIN)"
-sed "s/__DOMAIN__/$DOMAIN/g" "$HERE/Caddyfile" >/etc/caddy/Caddyfile
+# Each site on this server has its own file in /etc/caddy/sites/; the Caddyfile only imports them.
+install -d /etc/caddy/sites
+sed "s/__DOMAIN__/$DOMAIN/g" "$HERE/splitter.caddy" >/etc/caddy/sites/splitter.caddy
+grep -qs '^import sites/\*' /etc/caddy/Caddyfile || echo 'import sites/*.caddy' >>/etc/caddy/Caddyfile
 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1
 systemctl enable caddy >/dev/null 2>&1
 systemctl reload-or-restart caddy
 
 echo
 echo "Server set up. Next: deploy/deploy.sh to build and start the app."
-echo "Make sure the DNS A records for $DOMAIN and www.$DOMAIN point to this server."
+echo "Make sure the DNS A record for $DOMAIN points to this server."
