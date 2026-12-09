@@ -13,6 +13,12 @@ only the splitters they're a member of. The one who creates a splitter is its ow
 they sign in with it). Members can see and change everything, add others and leave; only the owner can remove
 people, make a new invite link (the old one stops working) and delete the splitter.
 
+**Without an account**, splitters are kept in the browser (localStorage, marked "Saved in this browser only"). Each
+change is sent with the whole splitter to `POST /api/local` (`{splitter, method, path, body}`), which loads it into a
+throwaway in-memory database, applies the change with the same handlers and answers `{data, state}`; nothing is
+stored. Only a splitter's contents can be changed that way (not sharing), within size limits, 300 requests a minute
+per client. After signing in, **Move to my account** moves one into the account (`POST /api/splitters/import`).
+
 Several people can work in a splitter at once: pages refresh every 20 seconds (and when you come back to the tab),
 and changing a bill someone else changed since you loaded it is refused with a message, rather than overwriting
 their change.
