@@ -58,6 +58,10 @@ button.link.danger { color: var(--neg); }
 .hero { text-align: center; padding: 40px 0 24px; }
 .hero h1 { font-size: 2.2rem; }
 .signin { max-width: 420px; margin: 0 auto; text-align: center; }
+a.link { color: var(--accent); }
+a.link:hover { text-decoration: underline; }
+.local-tag { display: inline-block; font-size: .8em; color: var(--muted); border: 1px dashed var(--line); border-radius: 999px; padding: 1px 9px; }
+.local-actions { display: flex; align-items: center; gap: 8px; flex: none; }
 a.button { display: inline-block; text-decoration: none; font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--text); border-radius: 7px; padding: 7px 13px; }
 a.button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
 a.button.big, button.big { padding: 10px 22px; font-size: 1.05em; margin: 6px 0 12px; }
@@ -137,7 +141,7 @@ const COMMON_CURRENCIES = ["EUR", "USD", "GBP", "DKK", "SEK", "NOK", "CHF", "PLN
 
 let ME = null;              // { user, logout_url } of the signed-in account
 let loginUrl = "https://jachar.dk/auth/login";
-let current = null;         // id of the open splitter
+let current = null;         // id of the open splitter: a number, or a string for one kept in this browser
 let S = null;               // its latest state from the server
 let tab = localStorage.getItem("splitter-tab") || "bills";
 
@@ -158,9 +162,7 @@ async function api(method, path, body) {
   try { data = await res.json(); } catch {}
   if (res.status === 401) {
     if (data?.login_url) loginUrl = data.login_url;
-    ME = null;
-    closeDialog();
-    renderSignIn();
+    if (ME) { ME = null; closeDialog(); route(); }  // signed out meanwhile
     throw Object.assign(new Error("Please sign in"), { silent: true });
   }
   if (!res.ok) throw Object.assign(new Error(data?.error || res.statusText), { status: res.status });
@@ -168,7 +170,65 @@ async function api(method, path, body) {
 }
 
 /** The API of the open splitter: sapi("GET") is its state, sapi("POST", "/bills", …) adds a bill. */
-const sapi = (method, path = "", body) => api(method, `/api/splitters/${current}${path}`, body);
+const sapi = (method, path = "", body) =>
+  isLocal(current) ? localApi(method, path, body) : api(method, `/api/splitters/${current}${path}`, body);
+
+// ------------------------------------------------ splitters kept in this browser
+// Without an account, splitters live in localStorage: the state the server last
+// computed, minus the summary. Each change sends the splitter along to /api/local,
+// which applies it and answers the new state; the server keeps nothing.
+const LOCAL_KEY = "splitter-local";
+const isLocal = id => typeof id === "string";
+function localAll() {
+  try { return JSON.parse(localStorage.getItem(LOCAL_KEY)) || {}; } catch { return {}; }
+}
+const localGet = id => localAll()[id];
+function localPut(id, st) {
+  const { name, base_currency, persons, groups, methods, rates, bills } = st;
+  const all = localAll();
+  all[id] = { name, base_currency, persons, groups, methods, rates, bills, created: all[id]?.created || Date.now(), updated: Date.now() };
+  try { localStorage.setItem(LOCAL_KEY, JSON.stringify(all)); }
+  catch { throw new Error("Your browser has no room left to save this. Sign in to keep your splitters online instead."); }
+}
+function localDelete(id) {
+  const all = localAll();
+  delete all[id];
+  localStorage.setItem(LOCAL_KEY, JSON.stringify(all));
+}
+
+let localState = null;      // the state a change to a local splitter answered, for the refresh that follows
+
+async function localApi(method, path, body) {
+  const splitter = localGet(current);
+  if (!splitter) throw Object.assign(new Error("This splitter isn't saved in this browser."), { status: 404 });
+  const { data, state } = await api("POST", "/api/local", { splitter, method, path, body });
+  state.id = current;
+  if (method === "GET" && !path) return state;
+  localPut(current, state);
+  localState = state;
+  return data;
+}
+
+function createLocal(name, base_currency) {
+  const id = "l" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  localPut(id, { name: name.trim(), base_currency, persons: [], groups: [], methods: [], rates: [], bills: [] });
+  navigator.storage?.persist?.().catch(() => {});  // ask the browser not to clear it when space runs low
+  return id;
+}
+
+/** Move a splitter from this browser into the signed-in account; answers its new id. */
+async function moveToAccount(id) {
+  const { id: newId } = await api("POST", "/api/splitters/import", { splitter: localGet(id) });
+  localDelete(id);
+  return newId;
+}
+
+// Another tab changed a splitter kept in this browser.
+window.addEventListener("storage", e => {
+  if (e.key !== LOCAL_KEY || $("#dlg").open) return;
+  if (isLocal(current)) refresh().catch(() => {});
+  else if (!current) route();
+});
 
 const signInHref = () => `${loginUrl}?next=${encodeURIComponent(location.href)}`;
 
@@ -179,7 +239,7 @@ function homeLink() {
 }
 
 function userbar() {
-  if (!ME) return "";
+  if (!ME) return `<div class="userbar"><a class="button primary" style="color:var(--accent-text)" href="${esc(signInHref())}">Sign in</a></div>`;
   const next = encodeURIComponent(`${location.origin}/`);
   const account = `${ME.account_url}?next=${encodeURIComponent(location.href)}`;
   return `<div class="userbar"><a class="link" href="${esc(account)}" title="Your jachar.dk account: ${esc(ME.user.email)}">${esc(ME.user.name || ME.user.email)}</a> ·
@@ -235,6 +295,7 @@ function renderSignIn(note) {
       <a class="button primary big" href="${esc(signInHref())}">Sign in</a>
       <p class="muted small">One jachar.dk account works for Splitter and elplan. The first time you sign in, it creates your account.</p>
     </div>
+    <p class="muted small" style="text-align:center"><a class="link" href="#">Or use Splitter without an account</a>, saving your splitters in this browser.</p>
   </div>`;
 }
 
@@ -242,24 +303,42 @@ function renderSignIn(note) {
 async function renderHome() {
   current = null; S = null;
   document.title = "Splitter";
-  const list = await api("GET", "/api/splitters");
+  const list = ME ? await api("GET", "/api/splitters") : [];
+  const locals = Object.entries(localAll()).sort((x, y) => (y[1].created || 0) - (x[1].created || 0));
+  const summary = (cur, persons, bills) => `${esc(cur)} · ${persons} ${persons === 1 ? "person" : "people"} · ${bills} bill${bills === 1 ? "" : "s"}`;
   const items = list.map(x => `<a class="splitter-item" href="#/s/${x.id}">
       <div><strong>${esc(x.name)}</strong>
-        <div class="muted small">${esc(x.base_currency)} · ${x.persons} ${x.persons === 1 ? "person" : "people"} · ${x.bills} bill${x.bills === 1 ? "" : "s"}${x.members > 1 ? ` · shared by ${x.members} accounts` : ""}${x.role === "owner" ? "" : ` · owned by ${esc(x.owner)}`}</div></div>
+        <div class="muted small">${summary(x.base_currency, x.persons, x.bills)}${x.members > 1 ? ` · shared by ${x.members} accounts` : ""}${x.role === "owner" ? "" : ` · owned by ${esc(x.owner)}`}</div></div>
       <span class="muted">→</span>
     </a>`).join("");
+  const localItems = locals.map(([id, x]) => `<div class="splitter-item">
+      <a href="#/l/${id}" style="flex:1;color:inherit;text-decoration:none"><strong>${esc(x.name)}</strong>
+        <div class="muted small">${summary(x.base_currency, x.persons.length, x.bills.length)}</div></a>
+      ${ME ? `<button class="primary" data-move="${id}">Move to my account</button>` : `<a class="muted" href="#/l/${id}">→</a>`}
+    </div>`).join("");
+  const localCard = !locals.length ? "" : `<div class="card">
+      <h2>${ME ? "Still in this browser" : "Your splitters"}</h2>
+      <p class="muted small" style="margin-top:0">${ME
+        ? "These are only saved in this browser. Move them to your account to keep them safe and share them."
+        : `Saved only in this browser, on this device: clearing your browsing data deletes them. <a class="link" href="${esc(signInHref())}">Sign in</a> to keep them online and share them with your group; you can move these to your account.`}</p>
+      <div class="splitter-list">${localItems}</div>
+    </div>`;
+  const intro = ME ? "" : `<div class="card"><h2>Split trip expenses with friends</h2>
+      <p class="muted">Note who paid what and see who owes whom. You can use Splitter without an account: your splitters are then saved in this browser only.
+        <a class="link" href="${esc(signInHref())}">Sign in</a> to keep them online and share them, so everyone in the group can add bills.</p></div>`;
   $("#root").innerHTML = `
   <header class="top"><div class="wrap" style="padding-bottom:10px">
     <div class="spread"><div class="brandrow">${homeLink()}<h1 style="margin:0;font-size:1.35rem">Splitter</h1></div>${userbar()}</div>
   </div></header>
   <main class="wrap">
-    <div class="card">
+    ${ME ? `<div class="card">
       <h2>Your splitters</h2>
       ${items ? `<div class="splitter-list">${items}</div>` : `<p class="empty">None yet. Create one below, or open an invite link from a friend.</p>`}
-    </div>
+    </div>` : ""}
+    ${localCard}${locals.length ? "" : intro}
     <form class="card" id="create">
       <h2>New splitter</h2>
-      <p class="muted small">One splitter per trip or shared household. Afterwards, share it with your group from the splitter.</p>
+      <p class="muted small">One splitter per trip or shared household. ${ME ? "Afterwards, share it with your group from the splitter." : "It's saved in this browser; sign in to share it."}</p>
       <div class="row">
         <div class="grow"><label>Name</label><input name="name" required placeholder="e.g. Lisbon 2026" autocomplete="off"></div>
         <div style="width:130px"><label>Main currency</label>${currencySelect("base", "EUR", [["Common currencies", COMMON_CURRENCIES]])}</div>
@@ -267,27 +346,35 @@ async function renderHome() {
       <button class="primary" style="margin-top:14px">Create</button>
       <div class="error"></div>
     </form>
-    <p class="muted small">To join a friend's splitter, open the invite link they send you, or ask them to add ${esc(ME.user.email)} under Share.</p>
+    ${ME ? `<p class="muted small">To join a friend's splitter, open the invite link they send you, or ask them to add ${esc(ME.user.email)} under Share.</p>` : ""}
   </main>`;
   $("#create").onsubmit = async e => {
     e.preventDefault();
     const f = new FormData(e.target);
     try {
-      const { id } = await api("POST", "/api/splitters", { name: f.get("name"), base_currency: f.get("base") });
+      const name = String(f.get("name")).trim();
+      if (!name) throw new Error("Splitter name must not be empty");
+      const route = ME ? `s/${(await api("POST", "/api/splitters", { name, base_currency: f.get("base") })).id}` : `l/${createLocal(name, f.get("base"))}`;
       tab = "people";
       localStorage.setItem("splitter-tab", tab);
-      location.hash = `#/s/${id}`;
+      location.hash = `#/${route}`;
     } catch (ex) { if (!ex.silent) $(".error", e.target).textContent = ex.message; }
   };
+  $$("[data-move]").forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try { await moveToAccount(b.dataset.move); await renderHome(); }
+    catch (ex) { b.disabled = false; if (!ex.silent) alert(ex.message); }
+  });
 }
 
 // ---------------------------------------------------------------------- app
 async function refresh() {
   try {
-    S = await sapi("GET");
+    if (isLocal(current) && localState?.id === current) { S = localState; localState = null; }
+    else S = await sapi("GET");
   } catch (ex) {
     if (ex.status === 404) {
-      alert("This splitter doesn't exist any more, or you're no longer a member of it.");
+      alert(isLocal(current) ? ex.message : "This splitter doesn't exist any more, or you're no longer a member of it.");
       location.hash = "";
       return;
     }
@@ -309,7 +396,7 @@ async function act(fn) {
  * is being typed, and nothing is redrawn unless it changed.
  */
 async function softRefresh() {
-  if (!current || !S || document.hidden || $("#dlg").open) return;
+  if (!current || isLocal(current) || !S || document.hidden || $("#dlg").open) return;
   const a = document.activeElement;
   if (a && $("#root").contains(a) && a.matches("input, select, textarea")) return;
   const id = current;
@@ -335,12 +422,21 @@ function renderApp() {
     <div class="spread"><div class="brandrow">${homeLink()}<a class="back" href="#">← Your splitters</a></div>${userbar()}</div>
     <div class="spread">
       <div><h1 style="margin:0;font-size:1.35rem">${esc(S.name)}</h1>
-        <span class="muted small">Main currency ${esc(S.base_currency)} · ${S.persons.length} people · ${S.bills.length} bills${others ? ` · shared with ${others} ${others === 1 ? "account" : "accounts"}` : ""}</span></div>
-      <div class="row"><button onclick="shareDialog()">Share</button><button onclick="splitterSettings()">Settings</button></div>
+        <span class="muted small">Main currency ${esc(S.base_currency)} · ${S.persons.length} people · ${S.bills.length} bills${others ? ` · shared with ${others} ${others === 1 ? "account" : "accounts"}` : ""}</span>
+        ${isLocal(current) ? `<div style="margin-top:4px"><span class="local-tag" title="Clearing your browsing data deletes it">Saved in this browser only</span></div>` : ""}</div>
+      <div class="row">${isLocal(current)
+        ? (ME ? `<button class="primary" onclick="moveOpenSplitter()">Move to my account</button>` : `<a class="button" href="${esc(signInHref())}" title="Sign in to keep it online and share it">Sign in to share</a>`)
+        : `<button onclick="shareDialog()">Share</button>`}<button onclick="splitterSettings()">Settings</button></div>
     </div>
     <nav class="tabs">${TABS.map(([k, l]) => `<button class="${k === tab ? "active" : ""}" onclick="setTab('${k}')">${l}</button>`).join("")}</nav>
   </div></header>
   <main class="wrap">${warnings}${({ bills: viewBills, settle: viewSettle, people: viewPeople, payments: viewPayments, currencies: viewCurrencies }[tab] || viewBills)()}</main>`;
+}
+
+async function moveOpenSplitter() {
+  if (!confirm(`Move “${S.name}” to your account (${ME.user.email})? It's then saved online, where you can share it, and no longer in this browser.`)) return;
+  try { location.hash = `#/s/${await moveToAccount(current)}`; }
+  catch (ex) { if (!ex.silent) alert(ex.message); }
 }
 
 // ------------------------------------------------------------ share dialog
@@ -411,7 +507,9 @@ function splitterSettings() {
     <label>Splitter name</label>
     <div class="row"><input class="grow" name="name" value="${esc(S.name)}" autocomplete="off"><button class="primary">Rename</button></div>
     <h3 style="margin-top:20px">${S.owner ? "Delete" : "Leave"}</h3>
-    ${S.owner
+    ${isLocal(current)
+      ? `<p class="muted small">Deletes the splitter with all its bills from this browser.</p><button type="button" class="danger" id="delete-local">Delete splitter…</button>`
+      : S.owner
       ? `<p class="muted small">Deletes the splitter with all its bills, for everyone.</p><button type="button" class="danger" id="delete-splitter">Delete splitter…</button>`
       : `<p class="muted small">Removes the splitter from your list. The others keep it.</p><button type="button" class="danger" id="leave-splitter">Leave splitter</button>`}
     <div class="error" id="dlg-error"></div>
@@ -423,6 +521,10 @@ function splitterSettings() {
     catch (ex) { if (!ex.silent) $("#dlg-error").textContent = ex.message; }
   };
   if ($("#leave-splitter")) $("#leave-splitter").onclick = leaveSplitter;
+  if ($("#delete-local")) $("#delete-local").onclick = () => {
+    if (!confirm(`Delete “${S.name}” and all its bills? There's no copy anywhere else.`)) return;
+    localDelete(current); closeDialog(); location.hash = "";
+  };
   if ($("#delete-splitter")) $("#delete-splitter").onclick = async () => {
     const typed = prompt(`This deletes “${S.name}” and all its bills for everyone in it. Type the splitter's name to confirm:`);
     if (typed === null) return;
@@ -787,9 +889,15 @@ function closeDialog() { $("#dlg").close(); }
 /** Show what the address says: #/s/<id> is a splitter, anything else the list. */
 async function route() {
   const m = location.hash.match(/^#\/s\/(\d+)/);
+  const l = location.hash.match(/^#\/l\/([a-z0-9]+)$/);
   closeDialog();
   try {
-    if (m) {
+    if (l) {
+      if (l[1] !== current) { current = l[1]; S = null; localState = null; }
+      await refresh();
+    } else if (m && !ME) {
+      renderSignIn("Sign in to open this splitter.");
+    } else if (m) {
       if (+m[1] !== current) { current = +m[1]; S = null; }
       await refresh();
     } else {
@@ -807,11 +915,14 @@ async function boot() {
   try {
     ME = await api("GET", "/api/me");
   } catch (ex) {
-    if (ex.silent && invite) renderSignIn("You've been invited to a splitter. Sign in to join it.");
-    else if (!ex.silent) $("#root").innerHTML = `<div class="wrap"><div class="card"><p class="error">${esc(ex.message)}</p><button onclick="location.reload()">Try again</button></div></div>`;
-    return;
+    if (!ex.silent) {
+      $("#root").innerHTML = `<div class="wrap"><div class="card"><p class="error">${esc(ex.message)}</p><button onclick="location.reload()">Try again</button></div></div>`;
+      return;
+    }
+    // Not signed in: an invite needs an account; anything else works from this browser.
+    if (invite) return renderSignIn("You've been invited to a splitter. Sign in to join it.");
   }
-  if (invite) {
+  if (invite && ME) {
     history.replaceState(null, "", location.pathname + location.search);
     try {
       const { id } = await api("POST", "/api/join", { invite });

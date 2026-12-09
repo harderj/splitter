@@ -15,6 +15,8 @@ use serde_json::json;
 use crate::auth::{self, Auth, User};
 use crate::settle::{self, Adjacency, PersonId};
 
+mod local;
+
 const INDEX_HTML: &str = include_str!("../static/index.html");
 
 #[derive(Clone)]
@@ -22,11 +24,18 @@ pub struct AppState {
     db: Arc<Mutex<Connection>>,
     attempts: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
     auth: Arc<Auth>,
+    /// The "user" of splitters kept in a browser (see `local`).
+    guest: Arc<Auth>,
 }
 
 impl AppState {
     pub fn new(conn: Connection, auth: Auth) -> Self {
-        Self { db: Arc::new(Mutex::new(conn)), attempts: Arc::default(), auth: Arc::new(auth) }
+        Self {
+            db: Arc::new(Mutex::new(conn)),
+            attempts: Arc::default(),
+            auth: Arc::new(auth),
+            guest: Arc::new(Auth::fixed(local::guest())),
+        }
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -41,33 +50,29 @@ impl FromRef<AppState> for Arc<Auth> {
 }
 
 pub fn router(state: AppState) -> Router {
-    // Creating splitters and joining by invite; rate limited per client IP.
+    // Creating splitters, moving them from a browser and joining by invite; rate limited per client IP.
     let limited = Router::new()
         .route("/api/splitters", post(create_splitter))
+        .route("/api/splitters/import", post(local::import))
         .route("/api/join", post(join))
         .route_layer(middleware::from_fn_with_state(state.clone(), rate_limit));
 
-    // One splitter, for its members.
-    let splitter = Router::new()
-        .route("/", get(get_state).delete(delete_splitter))
-        .route("/settings", put(update_settings))
-        .route("/name", put(rename_splitter))
+    // Working on a splitter kept in the browser: no account, nothing stored.
+    let guest = Router::new()
+        .route("/api/local", post(local::run))
+        .route_layer(middleware::from_fn_with_state(state.clone(), local_rate_limit));
+
+    // One splitter, for its members: its contents, plus sharing and deleting.
+    let splitter = content_routes()
+        .route("/", delete(delete_splitter))
         .route("/invite", get(get_invite).post(reset_invite))
         .route("/members", post(add_member))
-        .route("/members/{email}", delete(remove_member))
-        .route("/persons", post(add_person))
-        .route("/persons/{id}", put(rename_person).delete(delete_person))
-        .route("/groups", post(add_group))
-        .route("/groups/{id}", put(update_group).delete(delete_group))
-        .route("/methods", post(add_method))
-        .route("/methods/{id}", put(update_method).delete(delete_method))
-        .route("/rates/{code}", put(set_rate).delete(delete_rate))
-        .route("/bills", post(add_bill))
-        .route("/bills/{id}", put(update_bill).delete(delete_bill));
+        .route("/members/{email}", delete(remove_member));
 
     Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
         .merge(limited)
+        .merge(guest)
         .route("/api/me", get(me))
         .route("/api/splitters", get(list_splitters))
         .nest("/api/splitters/{sid}", splitter)
@@ -80,9 +85,27 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// A splitter's contents: what both shared splitters and those kept in a browser have.
+fn content_routes() -> Router<AppState> {
+    Router::new()
+        .route("/", get(get_state))
+        .route("/settings", put(update_settings))
+        .route("/name", put(rename_splitter))
+        .route("/persons", post(add_person))
+        .route("/persons/{id}", put(rename_person).delete(delete_person))
+        .route("/groups", post(add_group))
+        .route("/groups/{id}", put(update_group).delete(delete_group))
+        .route("/methods", post(add_method))
+        .route("/methods/{id}", put(update_method).delete(delete_method))
+        .route("/rates/{code}", put(set_rate).delete(delete_rate))
+        .route("/bills", post(add_bill))
+        .route("/bills/{id}", put(update_bill).delete(delete_bill))
+}
+
 // ---------------------------------------------------------------------------
 // Errors
 
+#[derive(Debug)]
 pub struct AppError(StatusCode, String);
 
 type ApiResult<T> = Result<T, AppError>;
@@ -132,12 +155,22 @@ fn forbidden(msg: &str) -> AppError {
 // Rate limiting
 
 const RATE_LIMIT_MAX: u32 = 10;
+/// Every change to a splitter kept in a browser is a request.
+const LOCAL_RATE_LIMIT_MAX: u32 = 300;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 
 /// Allows `RATE_LIMIT_MAX` requests per `RATE_LIMIT_WINDOW` per client. The client
 /// is identified by the `X-Forwarded-For` header set by the reverse proxy, so the
 /// server must only be reachable through that proxy.
 async fn rate_limit(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    limit(st, req, next, "", RATE_LIMIT_MAX).await
+}
+
+async fn local_rate_limit(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    limit(st, req, next, "local ", LOCAL_RATE_LIMIT_MAX).await
+}
+
+async fn limit(st: AppState, req: Request, next: Next, bucket: &str, max: u32) -> Response {
     let client = req
         .headers()
         .get("x-forwarded-for")
@@ -146,6 +179,7 @@ async fn rate_limit(State(st): State<AppState>, req: Request, next: Next) -> Res
         .unwrap_or("unknown")
         .trim()
         .to_string();
+    let client = format!("{bucket}{client}");
     let now = Instant::now();
     {
         let mut attempts = st.attempts.lock().unwrap_or_else(|e| e.into_inner());
@@ -157,7 +191,7 @@ async fn rate_limit(State(st): State<AppState>, req: Request, next: Next) -> Res
             *entry = (0, now);
         }
         entry.0 += 1;
-        if entry.0 > RATE_LIMIT_MAX {
+        if entry.0 > max {
             return AppError(StatusCode::TOO_MANY_REQUESTS, "Too many attempts, please wait a minute".into())
                 .into_response();
         }

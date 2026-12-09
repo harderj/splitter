@@ -71,6 +71,20 @@ impl Auth {
         }
     }
 
+    /// Every request acts as `user`, without asking the auth service: for the splitters
+    /// kept in a browser, which are worked on in a database of their own.
+    pub fn fixed(user: User) -> Self {
+        Auth {
+            url: String::new(),
+            login_url: String::new(),
+            logout_url: String::new(),
+            account_url: String::new(),
+            dev_user: Some(user),
+            http: reqwest::Client::new(),
+            cache: Mutex::default(),
+        }
+    }
+
     /// The signed-in user of a request.
     pub async fn user(&self, headers: &HeaderMap) -> Result<User, AuthError> {
         if let Some(u) = &self.dev_user {
