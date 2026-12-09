@@ -10,7 +10,7 @@ On a fresh Ubuntu VPS, with the domain's DNS A record pointing to it
 and your SSH key in `~/.ssh/authorized_keys`:
 
 ```sh
-git clone <this repo> ~/splitter && cd ~/splitter
+git clone <this repo> ~/repos/splitter && cd ~/repos/splitter
 sudo deploy/setup-server.sh splitter.jachar.dk   # hardening, firewall, Caddy (HTTPS), services
 deploy/deploy.sh                            # build and (re)start the app
 ```
