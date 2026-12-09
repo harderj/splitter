@@ -207,7 +207,7 @@ fn new_token() -> String {
 
 /// The signed-in user, and where to sign out.
 async fn me(State(st): State<AppState>, user: User) -> Json<serde_json::Value> {
-    Json(json!({ "user": user, "logout_url": st.auth.logout_url }))
+    Json(json!({ "user": user, "logout_url": st.auth.logout_url, "account_url": st.auth.account_url }))
 }
 
 #[derive(Serialize)]

@@ -6,7 +6,7 @@ Written in Rust.
 
 ## Accounts and sharing
 
-People sign in with their jachar.dk account (Google, or GitHub if configured): the accounts service lives in the
+People sign in with their jachar.dk account (Google, GitHub if configured, or email and password): the accounts service lives in the
 [homepage repo](https://github.com/harderj/homepage) and runs on 127.0.0.1:8750 on the same server. Everyone sees
 only the splitters they're a member of. The one who creates a splitter is its owner; **Share** gives an invite link
 (whoever opens it and signs in becomes a member) and adds people by email address (they get access the next time

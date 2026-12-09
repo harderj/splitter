@@ -42,6 +42,8 @@ pub struct Auth {
     url: String,
     pub login_url: String,
     pub logout_url: String,
+    /// The account page (name, password, linked Google/GitHub).
+    pub account_url: String,
     dev_user: Option<User>,
     http: reqwest::Client,
     cache: Mutex<HashMap<String, (Instant, User)>>,
@@ -62,6 +64,7 @@ impl Auth {
             url: var("JACHAR_AUTH_URL", "http://127.0.0.1:8750").trim_end_matches('/').to_string(),
             login_url: var("JACHAR_LOGIN_URL", "https://jachar.dk/auth/login"),
             logout_url: var("JACHAR_LOGOUT_URL", "https://jachar.dk/auth/logout"),
+            account_url: var("JACHAR_ACCOUNT_URL", "https://jachar.dk/auth/account"),
             dev_user,
             http: reqwest::Client::builder().timeout(Duration::from_secs(5)).build().expect("HTTP client"),
             cache: Mutex::default(),

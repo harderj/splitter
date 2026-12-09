@@ -165,7 +165,8 @@ const signInHref = () => `${loginUrl}?next=${encodeURIComponent(location.href)}`
 function userbar() {
   if (!ME) return "";
   const next = encodeURIComponent(`${location.origin}/`);
-  return `<div class="userbar"><span title="${esc(ME.user.email)}">${esc(ME.user.name || ME.user.email)}</span> ·
+  const account = `${ME.account_url}?next=${encodeURIComponent(location.href)}`;
+  return `<div class="userbar"><a class="link" href="${esc(account)}" title="Your jachar.dk account: ${esc(ME.user.email)}">${esc(ME.user.name || ME.user.email)}</a> ·
     <form method="post" action="${esc(ME.logout_url)}?next=${next}"><button class="link">Sign out</button></form></div>`;
 }
 
