@@ -7,6 +7,7 @@ __DOMAIN__ {
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
+		Content-Security-Policy "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
 		Referrer-Policy "no-referrer"
 		-Server
 	}

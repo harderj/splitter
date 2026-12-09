@@ -9,6 +9,8 @@ ExecStart=/opt/splitter/splitter
 Environment=SPLITTER_ADDR=127.0.0.1:3000
 Environment=SPLITTER_DB=/var/lib/splitter/splitter.db
 StateDirectory=splitter
+# The database is private to the splitter user.
+StateDirectoryMode=0750
 WorkingDirectory=/var/lib/splitter
 Restart=on-failure
 RestartSec=2
@@ -25,6 +27,7 @@ ProtectKernelLogs=true
 ProtectControlGroups=true
 ProtectClock=true
 ProtectHostname=true
+ProtectProc=invisible
 RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
@@ -37,6 +40,10 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 UMask=0077
+# It only talks to Caddy and the accounts service, both on this machine: no way out to the
+# internet, even for someone who found a way to run code in it.
+IPAddressDeny=any
+IPAddressAllow=localhost
 
 [Install]
 WantedBy=multi-user.target
