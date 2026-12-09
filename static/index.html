@@ -30,6 +30,16 @@ h3 { font-size: 1rem; }
 .small { font-size: .87em; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row > .grow { flex: 1 1 160px; min-width: 0; }
+.brandrow { display: flex; align-items: center; gap: 12px; }
+.brandrow h1 { margin: 0; }
+.hero .brandrow { justify-content: center; gap: 16px; }
+.hero .home-link { padding-right: 16px; }
+.hero .home-link .jh { width: 34px; height: 34px; }
+.userbar a { color: var(--text); text-decoration: none; }
+.userbar a:hover { color: var(--accent); text-decoration: underline; }
+.home-link { display: flex; align-items: center; color: var(--text); padding: 3px 12px 3px 0; border-right: 1px solid var(--line); opacity: .85; }
+.home-link:hover, .home-link:focus-visible { opacity: 1; color: var(--accent); }
+.home-link .jh { width: 22px; height: 22px; display: block; }
 .spread { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 label { display: block; font-size: .87em; color: var(--muted); margin: 10px 0 4px; }
 input, select { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; width: 100%; }
@@ -162,6 +172,12 @@ const sapi = (method, path = "", body) => api(method, `/api/splitters/${current}
 
 const signInHref = () => `${loginUrl}?next=${encodeURIComponent(location.href)}`;
 
+/** The jachar.dk mark, linking to the homepage (this site's parent domain). */
+function homeLink() {
+  const home = `${location.protocol}//${location.host.replace(/^[^.]+\./, "")}/`;
+  return `<a class="home-link" href="${esc(home)}" title="jachar.dk: all apps"><svg class="jh" viewBox="2 11 76 76" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="11"><path d="M22 22H41.5"/><path d="M36 22V62C36 80 14 82 12 66"/><path d="M68 22V80"/><path d="M36 50H68"/></g></svg></a>`;
+}
+
 function userbar() {
   if (!ME) return "";
   const next = encodeURIComponent(`${location.origin}/`);
@@ -211,7 +227,7 @@ function renderSignIn(note) {
   $("#root").innerHTML = `
   <div class="wrap">
     <div class="hero">
-      <h1>Splitter</h1>
+      <div class="brandrow">${homeLink()}<h1>Splitter</h1></div>
       <p class="muted">Split trip expenses with friends: who paid what, who owes whom.</p>
     </div>
     <div class="card signin">
@@ -234,7 +250,7 @@ async function renderHome() {
     </a>`).join("");
   $("#root").innerHTML = `
   <header class="top"><div class="wrap" style="padding-bottom:10px">
-    <div class="spread"><h1 style="margin:0;font-size:1.35rem">Splitter</h1>${userbar()}</div>
+    <div class="spread"><div class="brandrow">${homeLink()}<h1 style="margin:0;font-size:1.35rem">Splitter</h1></div>${userbar()}</div>
   </div></header>
   <main class="wrap">
     <div class="card">
@@ -316,7 +332,7 @@ function renderApp() {
   const others = S.members.length - 1;
   $("#root").innerHTML = `
   <header class="top"><div class="wrap">
-    <div class="spread"><a class="back" href="#">← Your splitters</a>${userbar()}</div>
+    <div class="spread"><div class="brandrow">${homeLink()}<a class="back" href="#">← Your splitters</a></div>${userbar()}</div>
     <div class="spread">
       <div><h1 style="margin:0;font-size:1.35rem">${esc(S.name)}</h1>
         <span class="muted small">Main currency ${esc(S.base_currency)} · ${S.persons.length} people · ${S.bills.length} bills${others ? ` · shared with ${others} ${others === 1 ? "account" : "accounts"}` : ""}</span></div>
