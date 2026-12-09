@@ -44,11 +44,23 @@ button.link.danger { color: var(--neg); }
 .error:empty { display: none; }
 .warn { background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: var(--radius); padding: 10px 14px; margin-bottom: 10px; }
 
-/* Landing */
+/* Landing, sign-in and the list of splitters */
 .hero { text-align: center; padding: 40px 0 24px; }
 .hero h1 { font-size: 2.2rem; }
-.landing { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
-.landing .card button { margin-top: 14px; width: 100%; }
+.signin { max-width: 420px; margin: 0 auto; text-align: center; }
+a.button { display: inline-block; text-decoration: none; font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--text); border-radius: 7px; padding: 7px 13px; }
+a.button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+a.button.big, button.big { padding: 10px 22px; font-size: 1.05em; margin: 6px 0 12px; }
+.userbar { display: flex; align-items: center; gap: 6px; font-size: .87em; color: var(--muted); }
+.userbar form { display: inline; margin: 0; }
+.splitter-list { display: flex; flex-direction: column; }
+.splitter-item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 11px 4px; border-bottom: 1px solid var(--line); cursor: pointer; text-decoration: none; color: inherit; }
+.splitter-item:last-child { border-bottom: none; }
+.splitter-item:hover strong { color: var(--accent); }
+.back { text-decoration: none; color: var(--muted); font-size: .87em; }
+.back:hover { color: var(--accent); }
+.member { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+.member:last-child { border-bottom: none; }
 
 /* App */
 header.top { background: var(--card); border-bottom: 1px solid var(--line); }
@@ -113,23 +125,48 @@ function money(cents, cur) {
 }
 const COMMON_CURRENCIES = ["EUR", "USD", "GBP", "DKK", "SEK", "NOK", "CHF", "PLN", "CZK", "HUF", "JPY", "CAD", "AUD", "THB"];
 
-let token = localStorage.getItem("splitter-token");
-let S = null;               // latest server state
+let ME = null;              // { user, logout_url } of the signed-in account
+let loginUrl = "https://jachar.dk/auth/login";
+let current = null;         // id of the open splitter
+let S = null;               // its latest state from the server
 let tab = localStorage.getItem("splitter-tab") || "bills";
 
+/**
+ * Call the API (the jachar.dk session cookie goes along). Not signed in: shows the
+ * sign-in page and throws an error marked `silent`, which callers don't report.
+ */
 async function api(method, path, body) {
-  const res = await fetch(path, {
-    method,
-    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  if (res.status === 401 && token) { logoutLocal(); throw new Error("Please log in again"); }
-  if (!res.ok) {
-    let msg = res.statusText;
-    try { msg = (await res.json()).error || msg; } catch {}
-    throw new Error(msg);
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: body === undefined ? {} : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch { throw new Error("Can't reach the server. Check your connection and try again."); }
+  let data = null;
+  try { data = await res.json(); } catch {}
+  if (res.status === 401) {
+    if (data?.login_url) loginUrl = data.login_url;
+    ME = null;
+    closeDialog();
+    renderSignIn();
+    throw Object.assign(new Error("Please sign in"), { silent: true });
   }
-  return res.status === 204 || res.status === 201 ? null : res.json();
+  if (!res.ok) throw Object.assign(new Error(data?.error || res.statusText), { status: res.status });
+  return data;
+}
+
+/** The API of the open splitter: sapi("GET") is its state, sapi("POST", "/bills", …) adds a bill. */
+const sapi = (method, path = "", body) => api(method, `/api/splitters/${current}${path}`, body);
+
+const signInHref = () => `${loginUrl}?next=${encodeURIComponent(location.href)}`;
+
+function userbar() {
+  if (!ME) return "";
+  const next = encodeURIComponent(`${location.origin}/`);
+  return `<div class="userbar"><span title="${esc(ME.user.email)}">${esc(ME.user.name || ME.user.email)}</span> ·
+    <form method="post" action="${esc(ME.logout_url)}?next=${next}"><button class="link">Sign out</button></form></div>`;
 }
 
 const personName = id => S.persons.find(p => p.id === id)?.name ?? "?";
@@ -167,81 +204,107 @@ document.addEventListener("change", e => {
   sel.dispatchEvent(new Event("input", { bubbles: true }));
 }, true);
 
-// ------------------------------------------------------------------ landing
-function renderLanding(err = {}) {
+// ------------------------------------------------------------------ sign in
+function renderSignIn(note) {
+  current = null; S = null;
   $("#root").innerHTML = `
   <div class="wrap">
     <div class="hero">
       <h1>Splitter</h1>
       <p class="muted">Split trip expenses with friends: who paid what, who owes whom.</p>
     </div>
-    <div class="landing">
-      <form class="card" id="join">
-        <h2>Join existing Splitter</h2>
-        <p class="muted small">Ask your friends for the splitter's name and password.</p>
-        <label>Splitter name</label><input name="name" required autocomplete="username">
-        <label>Password</label><input name="password" type="password" required autocomplete="current-password">
-        <button class="primary">Join</button>
-        <div class="error">${esc(err.join)}</div>
-      </form>
-      <form class="card" id="create">
-        <h2>Create Splitter</h2>
-        <p class="muted small">Pick a name and password to share with your group.</p>
-        <label>Splitter name</label><input name="name" required placeholder="e.g. Lisbon 2026" autocomplete="off">
-        <label>Password</label><input name="password" type="password" required minlength="6" autocomplete="new-password">
-        <label>Repeat password</label><input name="password2" type="password" required autocomplete="new-password">
-        <label>Main currency</label>
-        ${currencySelect("base", "EUR", [["Common currencies", COMMON_CURRENCIES]])}
-        <button class="primary">Create</button>
-        <div class="error">${esc(err.create)}</div>
-      </form>
+    <div class="card signin">
+      <p>${esc(note || "Sign in to see your splitters, or to start a new one.")}</p>
+      <a class="button primary big" href="${esc(signInHref())}">Sign in</a>
+      <p class="muted small">One jachar.dk account works for Splitter and elplan. The first time you sign in, it creates your account.</p>
     </div>
   </div>`;
+}
 
-  $("#join").onsubmit = async e => {
-    e.preventDefault();
-    const f = new FormData(e.target);
-    try {
-      token = (await api("POST", "/api/login", { name: f.get("name"), password: f.get("password") })).token;
-      localStorage.setItem("splitter-token", token);
-      await refresh();
-    } catch (ex) { $(".error", e.target).textContent = ex.message; }
-  };
+// --------------------------------------------------------- list of splitters
+async function renderHome() {
+  current = null; S = null;
+  document.title = "Splitter";
+  const list = await api("GET", "/api/splitters");
+  const items = list.map(x => `<a class="splitter-item" href="#/s/${x.id}">
+      <div><strong>${esc(x.name)}</strong>
+        <div class="muted small">${esc(x.base_currency)} · ${x.persons} ${x.persons === 1 ? "person" : "people"} · ${x.bills} bill${x.bills === 1 ? "" : "s"}${x.members > 1 ? ` · shared by ${x.members} accounts` : ""}${x.role === "owner" ? "" : ` · owned by ${esc(x.owner)}`}</div></div>
+      <span class="muted">→</span>
+    </a>`).join("");
+  $("#root").innerHTML = `
+  <header class="top"><div class="wrap" style="padding-bottom:10px">
+    <div class="spread"><h1 style="margin:0;font-size:1.35rem">Splitter</h1>${userbar()}</div>
+  </div></header>
+  <main class="wrap">
+    <div class="card">
+      <h2>Your splitters</h2>
+      ${items ? `<div class="splitter-list">${items}</div>` : `<p class="empty">None yet. Create one below, or open an invite link from a friend.</p>`}
+    </div>
+    <form class="card" id="create">
+      <h2>New splitter</h2>
+      <p class="muted small">One splitter per trip or shared household. Afterwards, share it with your group from the splitter.</p>
+      <div class="row">
+        <div class="grow"><label>Name</label><input name="name" required placeholder="e.g. Lisbon 2026" autocomplete="off"></div>
+        <div style="width:130px"><label>Main currency</label>${currencySelect("base", "EUR", [["Common currencies", COMMON_CURRENCIES]])}</div>
+      </div>
+      <button class="primary" style="margin-top:14px">Create</button>
+      <div class="error"></div>
+    </form>
+    <p class="muted small">To join a friend's splitter, open the invite link they send you, or ask them to add ${esc(ME.user.email)} under Share.</p>
+  </main>`;
   $("#create").onsubmit = async e => {
     e.preventDefault();
     const f = new FormData(e.target);
-    if (f.get("password") !== f.get("password2")) { $(".error", e.target).textContent = "Passwords don't match"; return; }
     try {
-      token = (await api("POST", "/api/splitters", { name: f.get("name"), password: f.get("password"), base_currency: f.get("base") })).token;
-      localStorage.setItem("splitter-token", token);
+      const { id } = await api("POST", "/api/splitters", { name: f.get("name"), base_currency: f.get("base") });
       tab = "people";
-      await refresh();
-    } catch (ex) { $(".error", e.target).textContent = ex.message; }
+      localStorage.setItem("splitter-tab", tab);
+      location.hash = `#/s/${id}`;
+    } catch (ex) { if (!ex.silent) $(".error", e.target).textContent = ex.message; }
   };
-}
-
-function logoutLocal() {
-  token = null; S = null;
-  localStorage.removeItem("splitter-token");
-  renderLanding();
-}
-
-async function logout() {
-  try { await api("POST", "/api/logout"); } catch {}
-  logoutLocal();
 }
 
 // ---------------------------------------------------------------------- app
 async function refresh() {
-  S = await api("GET", "/api/state");
+  try {
+    S = await sapi("GET");
+  } catch (ex) {
+    if (ex.status === 404) {
+      alert("This splitter doesn't exist any more, or you're no longer a member of it.");
+      location.hash = "";
+      return;
+    }
+    throw ex;
+  }
+  document.title = `${S.name} · Splitter`;
   renderApp();
 }
 
 /** Run a mutation, then reload state; show errors with alert(). */
 async function act(fn) {
   try { await fn(); await refresh(); }
-  catch (ex) { alert(ex.message); }
+  catch (ex) { if (!ex.silent) alert(ex.message); }
 }
+
+/**
+ * Others may be changing the splitter too: reload it every 20 s while the page is
+ * visible, and on coming back to it. Skipped while a dialog is open or something
+ * is being typed, and nothing is redrawn unless it changed.
+ */
+async function softRefresh() {
+  if (!current || !S || document.hidden || $("#dlg").open) return;
+  const a = document.activeElement;
+  if (a && $("#root").contains(a) && a.matches("input, select, textarea")) return;
+  const id = current;
+  try {
+    const fresh = await sapi("GET");
+    if (id === current && !$("#dlg").open && JSON.stringify(fresh) !== JSON.stringify(S)) { S = fresh; renderApp(); }
+  } catch (ex) {
+    if (ex.status === 404 && id === current) refresh().catch(() => {});
+  }
+}
+setInterval(softRefresh, 20000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) softRefresh(); });
 
 const TABS = [["bills", "Bills"], ["settle", "Settle up"], ["people", "People & groups"], ["payments", "Payment methods"], ["currencies", "Currencies"]];
 
@@ -249,68 +312,106 @@ function setTab(t) { tab = t; localStorage.setItem("splitter-tab", t); renderApp
 
 function renderApp() {
   const warnings = S.summary.warnings.map(w => `<div class="warn">⚠️ ${esc(w)}</div>`).join("");
+  const others = S.members.length - 1;
   $("#root").innerHTML = `
   <header class="top"><div class="wrap">
+    <div class="spread"><a class="back" href="#">← Your splitters</a>${userbar()}</div>
     <div class="spread">
       <div><h1 style="margin:0;font-size:1.35rem">${esc(S.name)}</h1>
-        <span class="muted small">Main currency ${esc(S.base_currency)} · ${S.persons.length} people · ${S.bills.length} bills</span></div>
-      <div class="row"><button onclick="copyInvite(this)">Copy invite link</button><button onclick="splitterSettings()">Settings</button><button onclick="logout()">Log out</button></div>
+        <span class="muted small">Main currency ${esc(S.base_currency)} · ${S.persons.length} people · ${S.bills.length} bills${others ? ` · shared with ${others} ${others === 1 ? "account" : "accounts"}` : ""}</span></div>
+      <div class="row"><button onclick="shareDialog()">Share</button><button onclick="splitterSettings()">Settings</button></div>
     </div>
     <nav class="tabs">${TABS.map(([k, l]) => `<button class="${k === tab ? "active" : ""}" onclick="setTab('${k}')">${l}</button>`).join("")}</nav>
   </div></header>
   <main class="wrap">${warnings}${({ bills: viewBills, settle: viewSettle, people: viewPeople, payments: viewPayments, currencies: viewCurrencies }[tab] || viewBills)()}</main>`;
 }
 
-// -------------------------------------------------------------- invite link
-async function copyInvite(btn) {
-  try {
-    const link = `${location.origin}/#join=${(await api("GET", "/api/splitter/invite")).token}`;
-    try {
-      await navigator.clipboard.writeText(link);
-      btn.textContent = "Copied!";
-      setTimeout(() => { btn.textContent = "Copy invite link"; }, 1500);
-    } catch {
-      prompt("Copy this link and share it with your group:", link);
-    }
-  } catch (ex) { alert(ex.message); }
+// ------------------------------------------------------------ share dialog
+const inviteLink = token => `${location.origin}/#join=${token}`;
+
+async function shareDialog() {
+  let link = "";
+  try { link = inviteLink((await sapi("GET", "/invite")).token); }
+  catch (ex) { if (!ex.silent) alert(ex.message); return; }
+  const members = S.members.map(m => {
+    const you = m.email === S.me;
+    const action = you && !S.owner ? `<button type="button" class="link danger" data-leave>Leave</button>`
+      : !you && S.owner ? `<button type="button" class="link danger" data-remove="${esc(m.email)}">Remove</button>` : "";
+    return `<div class="member">
+      <div><strong>${esc(m.name || m.email)}</strong>${you ? " (you)" : ""}
+        <div class="muted small">${m.name ? esc(m.email) + " · " : ""}${m.role === "owner" ? "owner" : m.name ? "member" : "hasn't signed in yet"}</div></div>
+      ${action}
+    </div>`;
+  }).join("");
+  openDialog(`
+    <h2>Share “${esc(S.name)}”</h2>
+    <p class="muted small">Everyone here can see and change the bills, people and settings.</p>
+    <h3 style="margin-top:16px">Invite link</h3>
+    <p class="muted small" style="margin-top:0">Send it to your group: whoever opens it and signs in becomes a member.</p>
+    <div class="row"><input class="grow" readonly id="invite-link" value="${esc(link)}"><button type="button" id="copy-link">Copy</button></div>
+    ${S.owner ? `<button type="button" class="link" id="new-link" style="margin-top:4px">Make a new link (the old one stops working)</button>` : ""}
+    <h3 style="margin-top:16px">Add by email</h3>
+    <div class="row"><input class="grow" type="email" id="member-email" placeholder="friend@gmail.com" autocomplete="off"><button type="button" class="primary" id="add-member">Add</button></div>
+    <p class="muted small">They get access when they sign in to jachar.dk with that address.</p>
+    <h3 style="margin-top:16px">Members</h3>
+    ${members}
+    <div class="error" id="dlg-error"></div>
+    <div class="dialog-actions"><button type="button" onclick="closeDialog()">Close</button></div>`);
+  const fail = ex => { if (!ex.silent) $("#dlg-error").textContent = ex.message; };
+  const reload = async () => { await refresh(); await shareDialog(); };
+  $("#copy-link").onclick = async e => {
+    try { await navigator.clipboard.writeText($("#invite-link").value); e.target.textContent = "Copied!"; }
+    catch { $("#invite-link").select(); e.target.textContent = "Press Ctrl+C"; }
+    setTimeout(() => { e.target.textContent = "Copy"; }, 1500);
+  };
+  $("#invite-link").onfocus = e => e.target.select();
+  if ($("#new-link")) $("#new-link").onclick = async () => {
+    if (!confirm("Make a new invite link? The current link stops working; people who already joined stay members.")) return;
+    try { $("#invite-link").value = inviteLink((await sapi("POST", "/invite")).token); } catch (ex) { fail(ex); }
+  };
+  const add = async () => {
+    try { await sapi("POST", "/members", { email: $("#member-email").value }); await reload(); } catch (ex) { fail(ex); }
+  };
+  $("#add-member").onclick = add;
+  $("#member-email").onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); add(); } };
+  $$("[data-remove]").forEach(b => b.onclick = async () => {
+    if (!confirm(`Remove ${b.dataset.remove} from this splitter?`)) return;
+    try { await sapi("DELETE", `/members/${encodeURIComponent(b.dataset.remove)}`); await reload(); } catch (ex) { fail(ex); }
+  });
+  if ($("[data-leave]")) $("[data-leave]").onclick = leaveSplitter;
+}
+
+async function leaveSplitter() {
+  if (!confirm(`Leave “${S.name}”? You'll need a new invite to get back in.`)) return;
+  try { await sapi("DELETE", `/members/${encodeURIComponent(S.me)}`); closeDialog(); location.hash = ""; }
+  catch (ex) { if (!ex.silent) alert(ex.message); }
 }
 
 // ---------------------------------------------------------- settings dialog
 function splitterSettings() {
   openDialog(`
     <h2>Splitter settings</h2>
-    <div id="rename-splitter">
-      <label>Splitter name</label>
-      <div class="row"><input class="grow" name="name" value="${esc(S.name)}" autocomplete="off"><button type="button" id="save-name">Rename</button></div>
-    </div>
-    <h3 style="margin-top:18px">Change password</h3>
-    <p class="muted small">Everyone else will be logged out and the invite link stops working. They need the new password or a new link to join again.</p>
-    <label>Current password</label><input name="current" type="password" autocomplete="current-password">
-    <label>New password</label><input name="password" type="password" minlength="6" autocomplete="new-password">
-    <label>Repeat new password</label><input name="password2" type="password" autocomplete="new-password">
+    <label>Splitter name</label>
+    <div class="row"><input class="grow" name="name" value="${esc(S.name)}" autocomplete="off"><button class="primary">Rename</button></div>
+    <h3 style="margin-top:20px">${S.owner ? "Delete" : "Leave"}</h3>
+    ${S.owner
+      ? `<p class="muted small">Deletes the splitter with all its bills, for everyone.</p><button type="button" class="danger" id="delete-splitter">Delete splitter…</button>`
+      : `<p class="muted small">Removes the splitter from your list. The others keep it.</p><button type="button" class="danger" id="leave-splitter">Leave splitter</button>`}
     <div class="error" id="dlg-error"></div>
-    <div class="dialog-actions">
-      <button type="button" onclick="closeDialog()">Close</button>
-      <button class="primary">Change password</button>
-    </div>`);
+    <div class="dialog-actions"><button type="button" onclick="closeDialog()">Close</button></div>`);
   const form = $("#dlg-form");
-  const fail = ex => { $("#dlg-error").textContent = ex.message; };
-  $("#save-name").onclick = async () => {
-    try {
-      await api("PUT", "/api/splitter/name", { name: form.name.value });
-      closeDialog();
-      await refresh();
-    } catch (ex) { fail(ex); }
-  };
-  form.name.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); $("#save-name").click(); } };
   form.onsubmit = async e => {
     e.preventDefault();
-    if (form.password.value !== form.password2.value) return fail(new Error("Passwords don't match"));
-    try {
-      await api("PUT", "/api/splitter/password", { current_password: form.current.value, new_password: form.password.value });
-      closeDialog();
-      alert("Password changed. Share the new password with your group.");
-    } catch (ex) { fail(ex); }
+    try { await sapi("PUT", "/name", { name: form.name.value }); closeDialog(); await refresh(); }
+    catch (ex) { if (!ex.silent) $("#dlg-error").textContent = ex.message; }
+  };
+  if ($("#leave-splitter")) $("#leave-splitter").onclick = leaveSplitter;
+  if ($("#delete-splitter")) $("#delete-splitter").onclick = async () => {
+    const typed = prompt(`This deletes “${S.name}” and all its bills for everyone in it. Type the splitter's name to confirm:`);
+    if (typed === null) return;
+    if (typed.trim() !== S.name) return alert("The name didn't match, so nothing was deleted.");
+    try { await sapi("DELETE"); closeDialog(); location.hash = ""; }
+    catch (ex) { if (!ex.silent) $("#dlg-error").textContent = ex.message; }
   };
 }
 
@@ -415,17 +516,17 @@ function billDialog(id) {
   if (bill) $("#del").onclick = () => {
     if (!confirm(`Delete "${bill.description}"?`)) return;
     closeDialog();
-    act(() => api("DELETE", `/api/bills/${bill.id}`));
+    act(() => sapi("DELETE", `/bills/${bill.id}`));
   };
 
   form.onsubmit = async e => {
     e.preventDefault();
     try {
       const body = readBillForm();
-      await api(bill ? "PUT" : "POST", bill ? `/api/bills/${bill.id}` : "/api/bills", body);
+      await sapi(bill ? "PUT" : "POST", bill ? `/bills/${bill.id}` : "/bills", bill ? { ...body, rev: bill.rev } : body);
       closeDialog();
       await refresh();
-    } catch (ex) { $("#dlg-error").textContent = ex.message; }
+    } catch (ex) { if (!ex.silent) $("#dlg-error").textContent = ex.message; }
   };
 }
 
@@ -540,14 +641,14 @@ function viewPeople() {
 function addPerson(e) {
   e.preventDefault();
   const name = e.target.name.value;
-  act(async () => { await api("POST", "/api/persons", { name }); }).then(() => $("#add-person input")?.focus());
+  act(async () => { await sapi("POST", "/persons", { name }); }).then(() => $("#add-person input")?.focus());
 }
 function renamePerson(id) {
   const name = prompt("New name", personName(id));
-  if (name) act(() => api("PUT", `/api/persons/${id}`, { name }));
+  if (name) act(() => sapi("PUT", `/persons/${id}`, { name }));
 }
 function deletePerson(id) {
-  if (confirm(`Remove ${personName(id)}?`)) act(() => api("DELETE", `/api/persons/${id}`));
+  if (confirm(`Remove ${personName(id)}?`)) act(() => sapi("DELETE", `/persons/${id}`));
 }
 
 // ------------------------------------------ groups & payment methods dialog
@@ -573,16 +674,16 @@ function setDialog(kind, id) {
     e.preventDefault();
     const body = { name: e.target.name.value, member_ids: $$(".checks input:checked", e.target).map(i => +i.value) };
     try {
-      await api(set ? "PUT" : "POST", set ? `/api/${kind}/${set.id}` : `/api/${kind}`, body);
+      await sapi(set ? "PUT" : "POST", set ? `/${kind}/${set.id}` : `/${kind}`, body);
       closeDialog();
       await refresh();
-    } catch (ex) { $("#dlg-error").textContent = ex.message; }
+    } catch (ex) { if (!ex.silent) $("#dlg-error").textContent = ex.message; }
   };
 }
 
 function deleteSet(kind, id) {
   const set = SET_KINDS[kind].list().find(s => s.id === id);
-  if (confirm(`Delete ${SET_KINDS[kind].title} "${set.name}"?`)) act(() => api("DELETE", `/api/${kind}/${id}`));
+  if (confirm(`Delete ${SET_KINDS[kind].title} "${set.name}"?`)) act(() => sapi("DELETE", `/${kind}/${id}`));
 }
 
 // ------------------------------------------------------------- payments tab
@@ -646,14 +747,14 @@ function saveRate(e, code) {
   e.preventDefault();
   code = code || e.target.code.value.toUpperCase();
   const rate = parseFloat(e.target.rate.value.replace(",", "."));
-  act(() => api("PUT", `/api/rates/${encodeURIComponent(code)}`, { rate }));
+  act(() => sapi("PUT", `/rates/${encodeURIComponent(code)}`, { rate }));
 }
 function deleteRate(code) {
-  if (confirm(`Remove the rate for ${code}?`)) act(() => api("DELETE", `/api/rates/${encodeURIComponent(code)}`));
+  if (confirm(`Remove the rate for ${code}?`)) act(() => sapi("DELETE", `/rates/${encodeURIComponent(code)}`));
 }
 function changeBase(e) {
   e.preventDefault();
-  act(() => api("PUT", "/api/settings", { base_currency: e.target.base.value.toUpperCase() }));
+  act(() => sapi("PUT", "/settings", { base_currency: e.target.base.value.toUpperCase() }));
 }
 
 // ------------------------------------------------------------------- dialog
@@ -666,21 +767,44 @@ function openDialog(html) {
 function closeDialog() { $("#dlg").close(); }
 
 // --------------------------------------------------------------------- boot
+/** Show what the address says: #/s/<id> is a splitter, anything else the list. */
+async function route() {
+  const m = location.hash.match(/^#\/s\/(\d+)/);
+  closeDialog();
+  try {
+    if (m) {
+      if (+m[1] !== current) { current = +m[1]; S = null; }
+      await refresh();
+    } else {
+      await renderHome();
+    }
+  } catch (ex) {
+    if (!ex.silent) $("#root").innerHTML = `<div class="wrap"><div class="card"><p class="error">${esc(ex.message)}</p><button onclick="route()">Try again</button></div></div>`;
+  }
+}
+window.addEventListener("hashchange", () => { if (!location.hash.startsWith("#join=")) route(); });
+
 async function boot() {
+  localStorage.removeItem("splitter-token"); // from before accounts
   const invite = new URLSearchParams(location.hash.slice(1)).get("join");
+  try {
+    ME = await api("GET", "/api/me");
+  } catch (ex) {
+    if (ex.silent && invite) renderSignIn("You've been invited to a splitter. Sign in to join it.");
+    else if (!ex.silent) $("#root").innerHTML = `<div class="wrap"><div class="card"><p class="error">${esc(ex.message)}</p><button onclick="location.reload()">Try again</button></div></div>`;
+    return;
+  }
   if (invite) {
     history.replaceState(null, "", location.pathname + location.search);
-    token = null; // so a bad link's 401 doesn't log out an existing session
     try {
-      token = (await api("POST", "/api/join", { invite })).token;
-      localStorage.setItem("splitter-token", token);
+      const { id } = await api("POST", "/api/join", { invite });
+      history.replaceState(null, "", `#/s/${id}`);
     } catch (ex) {
-      token = localStorage.getItem("splitter-token");
-      if (!token) return renderLanding({ join: ex.message });
+      if (ex.silent) return;
       alert(ex.message);
     }
   }
-  if (token) refresh().catch(() => logoutLocal()); else renderLanding();
+  route();
 }
 boot();
 </script>

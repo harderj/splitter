@@ -2,19 +2,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use argon2::Argon2;
-use argon2::password_hash::phc::PasswordHash;
-use argon2::password_hash::{PasswordHasher, PasswordVerifier};
-use axum::extract::{FromRequestParts, Path, Request, State};
+use axum::extract::{FromRef, FromRequestParts, Path, RawPathParams, Request, State};
 use axum::http::{StatusCode, header, request::Parts};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::auth::{self, Auth, User};
 use crate::settle::{self, Adjacency, PersonId};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -23,11 +21,12 @@ const INDEX_HTML: &str = include_str!("../static/index.html");
 pub struct AppState {
     db: Arc<Mutex<Connection>>,
     attempts: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+    auth: Arc<Auth>,
 }
 
 impl AppState {
-    pub fn new(conn: Connection) -> Self {
-        Self { db: Arc::new(Mutex::new(conn)), attempts: Arc::default() }
+    pub fn new(conn: Connection, auth: Auth) -> Self {
+        Self { db: Arc::new(Mutex::new(conn)), attempts: Arc::default(), auth: Arc::new(auth) }
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -35,32 +34,49 @@ impl AppState {
     }
 }
 
+impl FromRef<AppState> for Arc<Auth> {
+    fn from_ref(st: &AppState) -> Self {
+        st.auth.clone()
+    }
+}
+
 pub fn router(state: AppState) -> Router {
-    // Routes that check passwords or create accounts; rate limited per client IP.
+    // Creating splitters and joining by invite; rate limited per client IP.
     let limited = Router::new()
         .route("/api/splitters", post(create_splitter))
-        .route("/api/login", post(login))
         .route("/api/join", post(join))
-        .route("/api/splitter/password", put(change_password))
         .route_layer(middleware::from_fn_with_state(state.clone(), rate_limit));
+
+    // One splitter, for its members.
+    let splitter = Router::new()
+        .route("/", get(get_state).delete(delete_splitter))
+        .route("/settings", put(update_settings))
+        .route("/name", put(rename_splitter))
+        .route("/invite", get(get_invite).post(reset_invite))
+        .route("/members", post(add_member))
+        .route("/members/{email}", delete(remove_member))
+        .route("/persons", post(add_person))
+        .route("/persons/{id}", put(rename_person).delete(delete_person))
+        .route("/groups", post(add_group))
+        .route("/groups/{id}", put(update_group).delete(delete_group))
+        .route("/methods", post(add_method))
+        .route("/methods/{id}", put(update_method).delete(delete_method))
+        .route("/rates/{code}", put(set_rate).delete(delete_rate))
+        .route("/bills", post(add_bill))
+        .route("/bills/{id}", put(update_bill).delete(delete_bill));
 
     Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
         .merge(limited)
-        .route("/api/logout", post(logout))
-        .route("/api/state", get(get_state))
-        .route("/api/settings", put(update_settings))
-        .route("/api/splitter/name", put(rename_splitter))
-        .route("/api/splitter/invite", get(get_invite))
-        .route("/api/persons", post(add_person))
-        .route("/api/persons/{id}", put(rename_person).delete(delete_person))
-        .route("/api/groups", post(add_group))
-        .route("/api/groups/{id}", put(update_group).delete(delete_group))
-        .route("/api/methods", post(add_method))
-        .route("/api/methods/{id}", put(update_method).delete(delete_method))
-        .route("/api/rates/{code}", put(set_rate).delete(delete_rate))
-        .route("/api/bills", post(add_bill))
-        .route("/api/bills/{id}", put(update_bill).delete(delete_bill))
+        .route("/api/me", get(me))
+        .route("/api/splitters", get(list_splitters))
+        .nest("/api/splitters/{sid}", splitter)
+        .layer(middleware::from_fn(auth::same_origin))
+        .layer(middleware::map_response(|mut res: Response| async move {
+            // Data depends on who is signed in; never let a cache keep it.
+            res.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+            res
+        }))
         .with_state(state)
 }
 
@@ -108,8 +124,8 @@ fn not_found() -> AppError {
     AppError(StatusCode::NOT_FOUND, "Not found".into())
 }
 
-fn unauthorized(msg: &str) -> AppError {
-    AppError(StatusCode::UNAUTHORIZED, msg.into())
+fn forbidden(msg: &str) -> AppError {
+    AppError(StatusCode::FORBIDDEN, msg.into())
 }
 
 // ---------------------------------------------------------------------------
@@ -150,31 +166,37 @@ async fn rate_limit(State(st): State<AppState>, req: Request, next: Next) -> Res
 }
 
 // ---------------------------------------------------------------------------
-// Authentication
+// Access: splitters belong to jachar.dk accounts
 
-/// The splitter the request's bearer token is logged into.
-pub struct Auth {
+/// The signed-in user, as a member of the splitter in the path (`{sid}`).
+/// Anyone else gets 404, so splitter ids reveal nothing.
+pub struct Member {
     splitter_id: i64,
-    token: String,
+    owner: bool,
+    user: User,
 }
 
-impl FromRequestParts<AppState> for Auth {
-    type Rejection = AppError;
+impl FromRequestParts<AppState> for Member {
+    type Rejection = Response;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> ApiResult<Self> {
-        let token = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .ok_or_else(|| unauthorized("Not logged in"))?
-            .to_string();
-        let splitter_id = state
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Response> {
+        let user = User::from_request_parts(parts, state).await?;
+        let sid = RawPathParams::from_request_parts(parts, state)
+            .await
+            .ok()
+            .and_then(|p| p.iter().find(|(k, _)| *k == "sid").and_then(|(_, v)| v.parse::<i64>().ok()))
+            .ok_or_else(|| not_found().into_response())?;
+        let role: Option<String> = state
             .db()
-            .query_row("SELECT splitter_id FROM sessions WHERE token = ?1", [&token], |r| r.get(0))
-            .optional()?
-            .ok_or_else(|| unauthorized("Session expired, please log in again"))?;
-        Ok(Auth { splitter_id, token })
+            .query_row(
+                "SELECT role FROM members WHERE splitter_id = ?1 AND email = ?2",
+                params![sid, user.email],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::from(e).into_response())?;
+        let role = role.ok_or_else(|| not_found().into_response())?;
+        Ok(Member { splitter_id: sid, owner: role == "owner", user })
     }
 }
 
@@ -183,68 +205,80 @@ fn new_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn create_session(conn: &Connection, splitter_id: i64) -> ApiResult<String> {
-    let token = new_token();
-    conn.execute(
-        "INSERT INTO sessions (token, splitter_id) VALUES (?1, ?2)",
-        params![token, splitter_id],
-    )?;
-    Ok(token)
+/// The signed-in user, and where to sign out.
+async fn me(State(st): State<AppState>, user: User) -> Json<serde_json::Value> {
+    Json(json!({ "user": user, "logout_url": st.auth.logout_url }))
+}
+
+#[derive(Serialize)]
+struct SplitterSummary {
+    id: i64,
+    name: String,
+    base_currency: String,
+    role: String,
+    owner: String,
+    members: i64,
+    persons: i64,
+    bills: i64,
+}
+
+/// The splitters the signed-in user is a member of, newest first.
+async fn list_splitters(State(st): State<AppState>, user: User) -> ApiResult<Json<Vec<SplitterSummary>>> {
+    let conn = st.db();
+    let list = conn
+        .prepare(
+            "SELECT s.id, s.name, s.base_currency, m.role,
+                    (SELECT email FROM members o WHERE o.splitter_id = s.id AND o.role = 'owner'),
+                    (SELECT COUNT(*) FROM members x WHERE x.splitter_id = s.id),
+                    (SELECT COUNT(*) FROM persons p WHERE p.splitter_id = s.id),
+                    (SELECT COUNT(*) FROM bills b WHERE b.splitter_id = s.id)
+             FROM splitters s JOIN members m ON m.splitter_id = s.id AND m.email = ?1
+             ORDER BY s.created_at DESC, s.id DESC",
+        )?
+        .query_map([&user.email], |r| {
+            Ok(SplitterSummary {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                base_currency: r.get(2)?,
+                role: r.get(3)?,
+                owner: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                members: r.get(5)?,
+                persons: r.get(6)?,
+                bills: r.get(7)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(Json(list))
 }
 
 #[derive(Deserialize)]
 struct CreateSplitter {
     name: String,
-    password: String,
     base_currency: String,
 }
 
-#[derive(Deserialize)]
-struct Login {
-    name: String,
-    password: String,
-}
-
 #[derive(Serialize)]
-struct TokenResponse {
-    token: String,
+struct IdResponse {
+    id: i64,
 }
 
 async fn create_splitter(
     State(st): State<AppState>,
+    user: User,
     Json(req): Json<CreateSplitter>,
-) -> ApiResult<Json<TokenResponse>> {
+) -> ApiResult<Json<IdResponse>> {
     let name = clean_name(&req.name, "Splitter name")?;
-    check_password(&req.password)?;
     let base = currency_code(&req.base_currency)?;
-    let hash = hash_password(req.password).await?;
-
-    let conn = st.db();
-    conn.execute(
-        "INSERT INTO splitters (name, password_hash, base_currency) VALUES (?1, ?2, ?3)",
-        params![name, hash, base],
-    )
-    .map_err(name_taken)?;
-    let token = create_session(&conn, conn.last_insert_rowid())?;
-    Ok(Json(TokenResponse { token }))
-}
-
-async fn login(State(st): State<AppState>, Json(req): Json<Login>) -> ApiResult<Json<TokenResponse>> {
-    let row: Option<(i64, String)> = st
-        .db()
-        .query_row(
-            "SELECT id, password_hash FROM splitters WHERE name = ?1",
-            [req.name.trim()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let wrong = || unauthorized("Wrong splitter name or password");
-    let (id, hash) = row.ok_or_else(wrong)?;
-    if !verify_password(req.password, hash).await {
-        return Err(wrong());
-    }
-    let token = create_session(&st.db(), id)?;
-    Ok(Json(TokenResponse { token }))
+    let mut conn = st.db();
+    let tx = conn.transaction()?;
+    tx.execute("INSERT INTO splitters (name, base_currency) VALUES (?1, ?2)", params![name, base])?;
+    let id = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO members (splitter_id, email, role, name) VALUES (?1, ?2, 'owner', ?3)",
+        params![id, user.email, user.name],
+    )?;
+    tx.commit()?;
+    Ok(Json(IdResponse { id }))
 }
 
 #[derive(Deserialize)]
@@ -252,113 +286,126 @@ struct Join {
     invite: String,
 }
 
-async fn join(State(st): State<AppState>, Json(req): Json<Join>) -> ApiResult<Json<TokenResponse>> {
+/// Opening an invite link while signed in makes you a member.
+async fn join(State(st): State<AppState>, user: User, Json(req): Json<Join>) -> ApiResult<Json<IdResponse>> {
     let conn = st.db();
     let id: i64 = conn
         .query_row("SELECT splitter_id FROM invites WHERE token = ?1", [&req.invite], |r| r.get(0))
         .optional()?
-        .ok_or_else(|| unauthorized("This invite link is no longer valid"))?;
-    let token = create_session(&conn, id)?;
-    Ok(Json(TokenResponse { token }))
+        .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "This invite link is no longer valid".into()))?;
+    conn.execute(
+        "INSERT INTO members (splitter_id, email, role, name) VALUES (?1, ?2, 'member', ?3)
+         ON CONFLICT (splitter_id, email) DO UPDATE SET name = excluded.name",
+        params![id, user.email, user.name],
+    )?;
+    Ok(Json(IdResponse { id }))
+}
+
+#[derive(Serialize)]
+struct TokenResponse {
+    token: String,
 }
 
 /// The splitter's invite token, created on first request.
-async fn get_invite(State(st): State<AppState>, auth: Auth) -> ApiResult<Json<TokenResponse>> {
+async fn get_invite(State(st): State<AppState>, m: Member) -> ApiResult<Json<TokenResponse>> {
     let conn = st.db();
     conn.execute(
         "INSERT OR IGNORE INTO invites (token, splitter_id) VALUES (?1, ?2)",
-        params![new_token(), auth.splitter_id],
+        params![new_token(), m.splitter_id],
     )?;
     let token = conn.query_row(
         "SELECT token FROM invites WHERE splitter_id = ?1",
-        [auth.splitter_id],
+        [m.splitter_id],
         |r| r.get(0),
     )?;
     Ok(Json(TokenResponse { token }))
 }
 
-async fn logout(State(st): State<AppState>, auth: Auth) -> ApiResult<StatusCode> {
-    st.db().execute("DELETE FROM sessions WHERE token = ?1", [auth.token])?;
+/// A new invite link; the old one stops working (members stay members).
+async fn reset_invite(State(st): State<AppState>, m: Member) -> ApiResult<Json<TokenResponse>> {
+    if !m.owner {
+        return Err(forbidden("Only the owner can make a new invite link"));
+    }
+    let token = new_token();
+    st.db().execute(
+        "INSERT INTO invites (token, splitter_id) VALUES (?1, ?2)
+         ON CONFLICT (splitter_id) DO UPDATE SET token = excluded.token",
+        params![token, m.splitter_id],
+    )?;
+    Ok(Json(TokenResponse { token }))
+}
+
+async fn delete_splitter(State(st): State<AppState>, m: Member) -> ApiResult<StatusCode> {
+    if !m.owner {
+        return Err(forbidden("Only the owner can delete the splitter"));
+    }
+    st.db().execute("DELETE FROM splitters WHERE id = ?1", [m.splitter_id])?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-fn check_password(password: &str) -> ApiResult<()> {
-    if password.chars().count() < 6 {
-        return Err(bad("Password must be at least 6 characters"));
-    }
-    Ok(())
-}
-
-async fn hash_password(password: String) -> ApiResult<String> {
-    tokio::task::spawn_blocking(move || {
-        Argon2::default().hash_password(password.as_bytes()).map(|h| h.to_string())
-    })
-    .await
-    .map_err(|_| bad("Hashing failed"))?
-    .map_err(|_| bad("Hashing failed"))
-}
-
-async fn verify_password(password: String, hash: String) -> bool {
-    tokio::task::spawn_blocking(move || {
-        PasswordHash::new(&hash)
-            .map(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
-            .unwrap_or(false)
-    })
-    .await
-    .unwrap_or(false)
-}
-
-fn name_taken(e: rusqlite::Error) -> AppError {
-    match AppError::from(e) {
-        AppError(StatusCode::CONFLICT, _) => conflict("A splitter with that name already exists"),
-        other => other,
-    }
 }
 
 async fn rename_splitter(
     State(st): State<AppState>,
-    auth: Auth,
+    m: Member,
     Json(req): Json<NameInput>,
 ) -> ApiResult<StatusCode> {
     let name = clean_name(&req.name, "Splitter name")?;
-    st.db()
-        .execute("UPDATE splitters SET name = ?1 WHERE id = ?2", params![name, auth.splitter_id])
-        .map_err(name_taken)?;
+    st.db().execute("UPDATE splitters SET name = ?1 WHERE id = ?2", params![name, m.splitter_id])?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-struct ChangePassword {
-    current_password: String,
-    new_password: String,
+/// An email address as stored: trimmed, lower case, plausible.
+fn clean_email(s: &str) -> ApiResult<String> {
+    let s = s.trim().to_lowercase();
+    let plausible = s.len() <= 254
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+        && s.split_once('@').is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.') && !domain.contains('@'));
+    if plausible { Ok(s) } else { Err(bad("That doesn't look like an email address")) }
 }
 
-/// Change the password, log out every other session and revoke the invite
-/// link, so people who only knew the old password or link lose access.
-async fn change_password(
+#[derive(Deserialize)]
+struct EmailInput {
+    email: String,
+}
+
+/// Any member can add people by email; they get access when they sign in with it.
+async fn add_member(
     State(st): State<AppState>,
-    auth: Auth,
-    Json(req): Json<ChangePassword>,
+    m: Member,
+    Json(req): Json<EmailInput>,
 ) -> ApiResult<StatusCode> {
-    check_password(&req.new_password)?;
-    let old_hash: String = st.db().query_row(
-        "SELECT password_hash FROM splitters WHERE id = ?1",
-        [auth.splitter_id],
-        |r| r.get(0),
+    let email = clean_email(&req.email)?;
+    let added = st.db().execute(
+        "INSERT OR IGNORE INTO members (splitter_id, email, role) VALUES (?1, ?2, 'member')",
+        params![m.splitter_id, email],
     )?;
-    if !verify_password(req.current_password, old_hash).await {
-        return Err(bad("Current password is wrong"));
+    if added == 0 {
+        return Err(conflict(format!("{email} is already a member")));
     }
-    let hash = hash_password(req.new_password).await?;
-    let mut conn = st.db();
-    let tx = conn.transaction()?;
-    tx.execute("UPDATE splitters SET password_hash = ?1 WHERE id = ?2", params![hash, auth.splitter_id])?;
-    tx.execute(
-        "DELETE FROM sessions WHERE splitter_id = ?1 AND token <> ?2",
-        params![auth.splitter_id, auth.token],
+    Ok(StatusCode::CREATED)
+}
+
+/// The owner removes someone, or a member leaves. The owner can't leave
+/// (delete the splitter instead).
+async fn remove_member(
+    State(st): State<AppState>,
+    m: Member,
+    Path((_, email)): Path<(i64, String)>,
+) -> ApiResult<StatusCode> {
+    let email = email.trim().to_lowercase();
+    let yourself = email == m.user.email;
+    if yourself && m.owner {
+        return Err(bad("You own this splitter, so you can't leave it; delete it instead"));
+    }
+    if !yourself && !m.owner {
+        return Err(forbidden("Only the owner can remove other members"));
+    }
+    let removed = st.db().execute(
+        "DELETE FROM members WHERE splitter_id = ?1 AND email = ?2 AND role = 'member'",
+        params![m.splitter_id, email],
     )?;
-    tx.execute("DELETE FROM invites WHERE splitter_id = ?1", [auth.splitter_id])?;
-    tx.commit()?;
+    if removed == 0 {
+        return Err(not_found());
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -414,14 +461,14 @@ struct Settings {
 
 async fn update_settings(
     State(st): State<AppState>,
-    auth: Auth,
+    m: Member,
     Json(req): Json<Settings>,
 ) -> ApiResult<StatusCode> {
     let new_base = currency_code(&req.base_currency)?;
     let mut conn = st.db();
     let old_base: String = conn.query_row(
         "SELECT base_currency FROM splitters WHERE id = ?1",
-        [auth.splitter_id],
+        [m.splitter_id],
         |r| r.get(0),
     )?;
     if new_base == old_base {
@@ -431,7 +478,7 @@ async fn update_settings(
     let pivot: Option<f64> = conn
         .query_row(
             "SELECT rate FROM rates WHERE splitter_id = ?1 AND code = ?2",
-            params![auth.splitter_id, new_base],
+            params![m.splitter_id, new_base],
             |r| r.get(0),
         )
         .optional()?;
@@ -441,19 +488,19 @@ async fn update_settings(
     let tx = conn.transaction()?;
     tx.execute(
         "UPDATE rates SET rate = rate / ?1 WHERE splitter_id = ?2",
-        params![pivot, auth.splitter_id],
+        params![pivot, m.splitter_id],
     )?;
     tx.execute(
         "DELETE FROM rates WHERE splitter_id = ?1 AND code = ?2",
-        params![auth.splitter_id, new_base],
+        params![m.splitter_id, new_base],
     )?;
     tx.execute(
         "INSERT INTO rates (splitter_id, code, rate) VALUES (?1, ?2, ?3)",
-        params![auth.splitter_id, old_base, 1.0 / pivot],
+        params![m.splitter_id, old_base, 1.0 / pivot],
     )?;
     tx.execute(
         "UPDATE splitters SET base_currency = ?1 WHERE id = ?2",
-        params![new_base, auth.splitter_id],
+        params![new_base, m.splitter_id],
     )?;
     tx.commit()?;
     Ok(StatusCode::NO_CONTENT)
@@ -466,37 +513,37 @@ struct NameInput {
 
 async fn add_person(
     State(st): State<AppState>,
-    auth: Auth,
+    m: Member,
     Json(req): Json<NameInput>,
 ) -> ApiResult<StatusCode> {
     let name = clean_name(&req.name, "Name")?;
     st.db().execute(
         "INSERT INTO persons (splitter_id, name) VALUES (?1, ?2)",
-        params![auth.splitter_id, name],
+        params![m.splitter_id, name],
     )?;
     Ok(StatusCode::CREATED)
 }
 
 async fn rename_person(
     State(st): State<AppState>,
-    auth: Auth,
-    Path(id): Path<i64>,
+    m: Member,
+    Path((_, id)): Path<(i64, i64)>,
     Json(req): Json<NameInput>,
 ) -> ApiResult<StatusCode> {
     let name = clean_name(&req.name, "Name")?;
     let conn = st.db();
-    ensure_owned(&conn, "persons", auth.splitter_id, id)?;
+    ensure_owned(&conn, "persons", m.splitter_id, id)?;
     conn.execute("UPDATE persons SET name = ?1 WHERE id = ?2", params![name, id])?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn delete_person(
     State(st): State<AppState>,
-    auth: Auth,
-    Path(id): Path<i64>,
+    m: Member,
+    Path((_, id)): Path<(i64, i64)>,
 ) -> ApiResult<StatusCode> {
     let conn = st.db();
-    ensure_owned(&conn, "persons", auth.splitter_id, id)?;
+    ensure_owned(&conn, "persons", m.splitter_id, id)?;
     let used: i64 = conn.query_row(
         "SELECT (SELECT COUNT(*) FROM bill_payers WHERE person_id = ?1)
               + (SELECT COUNT(*) FROM bill_shares WHERE person_id = ?1)",
@@ -517,8 +564,8 @@ struct RateInput {
 
 async fn set_rate(
     State(st): State<AppState>,
-    auth: Auth,
-    Path(code): Path<String>,
+    m: Member,
+    Path((_, code)): Path<(i64, String)>,
     Json(req): Json<RateInput>,
 ) -> ApiResult<StatusCode> {
     let code = currency_code(&code)?;
@@ -528,7 +575,7 @@ async fn set_rate(
     let conn = st.db();
     let base: String = conn.query_row(
         "SELECT base_currency FROM splitters WHERE id = ?1",
-        [auth.splitter_id],
+        [m.splitter_id],
         |r| r.get(0),
     )?;
     if code == base {
@@ -537,19 +584,19 @@ async fn set_rate(
     conn.execute(
         "INSERT INTO rates (splitter_id, code, rate) VALUES (?1, ?2, ?3)
          ON CONFLICT (splitter_id, code) DO UPDATE SET rate = excluded.rate",
-        params![auth.splitter_id, code, req.rate],
+        params![m.splitter_id, code, req.rate],
     )?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn delete_rate(
     State(st): State<AppState>,
-    auth: Auth,
-    Path(code): Path<String>,
+    m: Member,
+    Path((_, code)): Path<(i64, String)>,
 ) -> ApiResult<StatusCode> {
     st.db().execute(
         "DELETE FROM rates WHERE splitter_id = ?1 AND code = ?2",
-        params![auth.splitter_id, code.to_uppercase()],
+        params![m.splitter_id, code.to_uppercase()],
     )?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -628,38 +675,38 @@ fn delete_set(conn: &Connection, t: &SetTables, splitter_id: i64, id: i64) -> Ap
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn add_group(State(st): State<AppState>, auth: Auth, Json(req): Json<SetInput>) -> ApiResult<StatusCode> {
-    save_set(&mut st.db(), &GROUPS, auth.splitter_id, None, req)
+async fn add_group(State(st): State<AppState>, m: Member, Json(req): Json<SetInput>) -> ApiResult<StatusCode> {
+    save_set(&mut st.db(), &GROUPS, m.splitter_id, None, req)
 }
 
 async fn update_group(
     State(st): State<AppState>,
-    auth: Auth,
-    Path(id): Path<i64>,
+    m: Member,
+    Path((_, id)): Path<(i64, i64)>,
     Json(req): Json<SetInput>,
 ) -> ApiResult<StatusCode> {
-    save_set(&mut st.db(), &GROUPS, auth.splitter_id, Some(id), req)
+    save_set(&mut st.db(), &GROUPS, m.splitter_id, Some(id), req)
 }
 
-async fn delete_group(State(st): State<AppState>, auth: Auth, Path(id): Path<i64>) -> ApiResult<StatusCode> {
-    delete_set(&st.db(), &GROUPS, auth.splitter_id, id)
+async fn delete_group(State(st): State<AppState>, m: Member, Path((_, id)): Path<(i64, i64)>) -> ApiResult<StatusCode> {
+    delete_set(&st.db(), &GROUPS, m.splitter_id, id)
 }
 
-async fn add_method(State(st): State<AppState>, auth: Auth, Json(req): Json<SetInput>) -> ApiResult<StatusCode> {
-    save_set(&mut st.db(), &METHODS, auth.splitter_id, None, req)
+async fn add_method(State(st): State<AppState>, m: Member, Json(req): Json<SetInput>) -> ApiResult<StatusCode> {
+    save_set(&mut st.db(), &METHODS, m.splitter_id, None, req)
 }
 
 async fn update_method(
     State(st): State<AppState>,
-    auth: Auth,
-    Path(id): Path<i64>,
+    m: Member,
+    Path((_, id)): Path<(i64, i64)>,
     Json(req): Json<SetInput>,
 ) -> ApiResult<StatusCode> {
-    save_set(&mut st.db(), &METHODS, auth.splitter_id, Some(id), req)
+    save_set(&mut st.db(), &METHODS, m.splitter_id, Some(id), req)
 }
 
-async fn delete_method(State(st): State<AppState>, auth: Auth, Path(id): Path<i64>) -> ApiResult<StatusCode> {
-    delete_set(&st.db(), &METHODS, auth.splitter_id, id)
+async fn delete_method(State(st): State<AppState>, m: Member, Path((_, id)): Path<(i64, i64)>) -> ApiResult<StatusCode> {
+    delete_set(&st.db(), &METHODS, m.splitter_id, id)
 }
 
 // ---------------------------------------------------------------------------
@@ -688,6 +735,8 @@ struct BillInput {
     payers: Vec<PayerInput>,
     split_mode: String,
     shares: Vec<ShareInput>,
+    /// When editing: the `rev` of the bill the edit started from.
+    rev: Option<i64>,
 }
 
 struct PreparedBill {
@@ -769,6 +818,7 @@ fn prepare_bill(req: BillInput) -> ApiResult<PreparedBill> {
 }
 
 fn save_bill(conn: &mut Connection, splitter_id: i64, id: Option<i64>, req: BillInput) -> ApiResult<StatusCode> {
+    let base_rev = req.rev;
     let b = prepare_bill(req)?;
     let people: Vec<i64> = b.payers.iter().map(|p| p.0).chain(b.shares.iter().map(|s| s.0)).collect();
     ensure_persons(conn, splitter_id, &people)?;
@@ -778,10 +828,17 @@ fn save_bill(conn: &mut Connection, splitter_id: i64, id: Option<i64>, req: Bill
     let tx = conn.transaction()?;
     let id = match id {
         Some(id) => {
-            tx.execute(
-                "UPDATE bills SET description = ?1, currency = ?2, date = ?3, split_mode = ?4 WHERE id = ?5",
-                params![b.description, b.currency, b.date, b.split_mode, id],
+            // Someone else may have saved this bill since it was opened here.
+            let changed = tx.execute(
+                "UPDATE bills SET description = ?1, currency = ?2, date = ?3, split_mode = ?4, rev = rev + 1
+                 WHERE id = ?5 AND (?6 IS NULL OR rev = ?6)",
+                params![b.description, b.currency, b.date, b.split_mode, id, base_rev],
             )?;
+            if changed == 0 {
+                return Err(conflict(
+                    "Someone else changed this bill while you were editing it. Close it and open it again to see their changes.",
+                ));
+            }
             tx.execute("DELETE FROM bill_payers WHERE bill_id = ?1", [id])?;
             tx.execute("DELETE FROM bill_shares WHERE bill_id = ?1", [id])?;
             id
@@ -811,22 +868,22 @@ fn save_bill(conn: &mut Connection, splitter_id: i64, id: Option<i64>, req: Bill
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn add_bill(State(st): State<AppState>, auth: Auth, Json(req): Json<BillInput>) -> ApiResult<StatusCode> {
-    save_bill(&mut st.db(), auth.splitter_id, None, req)
+async fn add_bill(State(st): State<AppState>, m: Member, Json(req): Json<BillInput>) -> ApiResult<StatusCode> {
+    save_bill(&mut st.db(), m.splitter_id, None, req)
 }
 
 async fn update_bill(
     State(st): State<AppState>,
-    auth: Auth,
-    Path(id): Path<i64>,
+    m: Member,
+    Path((_, id)): Path<(i64, i64)>,
     Json(req): Json<BillInput>,
 ) -> ApiResult<StatusCode> {
-    save_bill(&mut st.db(), auth.splitter_id, Some(id), req)
+    save_bill(&mut st.db(), m.splitter_id, Some(id), req)
 }
 
-async fn delete_bill(State(st): State<AppState>, auth: Auth, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+async fn delete_bill(State(st): State<AppState>, m: Member, Path((_, id)): Path<(i64, i64)>) -> ApiResult<StatusCode> {
     let conn = st.db();
-    ensure_owned(&conn, "bills", auth.splitter_id, id)?;
+    ensure_owned(&conn, "bills", m.splitter_id, id)?;
     conn.execute("DELETE FROM bills WHERE id = ?1", [id])?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -869,6 +926,7 @@ struct Share {
 #[derive(Serialize)]
 struct Bill {
     id: i64,
+    rev: i64,
     description: String,
     currency: String,
     date: Option<String>,
@@ -905,9 +963,21 @@ struct Summary {
 }
 
 #[derive(Serialize)]
+struct MemberView {
+    email: String,
+    name: Option<String>,
+    role: String,
+}
+
+#[derive(Serialize)]
 struct StateView {
+    id: i64,
     name: String,
     base_currency: String,
+    /// The signed-in user's email and role here.
+    me: String,
+    owner: bool,
+    members: Vec<MemberView>,
     persons: Vec<Person>,
     groups: Vec<NamedSet>,
     methods: Vec<NamedSet>,
@@ -941,9 +1011,21 @@ fn load_sets(conn: &Connection, t: &SetTables, splitter_id: i64) -> rusqlite::Re
     Ok(sets)
 }
 
-async fn get_state(State(st): State<AppState>, auth: Auth) -> ApiResult<Json<StateView>> {
+async fn get_state(State(st): State<AppState>, m: Member) -> ApiResult<Json<StateView>> {
     let conn = st.db();
-    let sid = auth.splitter_id;
+    let sid = m.splitter_id;
+    // Remember the member's name as their account has it, for the member list.
+    conn.execute(
+        "UPDATE members SET name = ?1 WHERE splitter_id = ?2 AND email = ?3 AND name IS NOT ?1",
+        params![m.user.name, sid, m.user.email],
+    )?;
+    let members: Vec<MemberView> = conn
+        .prepare(
+            "SELECT email, name, role FROM members WHERE splitter_id = ?1
+             ORDER BY role = 'owner' DESC, COALESCE(name, email) COLLATE NOCASE",
+        )?
+        .query_map([sid], |r| Ok(MemberView { email: r.get(0)?, name: r.get(1)?, role: r.get(2)? }))?
+        .collect::<Result<_, _>>()?;
     let (name, base_currency): (String, String) = conn.query_row(
         "SELECT name, base_currency FROM splitters WHERE id = ?1",
         [sid],
@@ -962,12 +1044,13 @@ async fn get_state(State(st): State<AppState>, auth: Auth) -> ApiResult<Json<Sta
 
     let mut bills: Vec<Bill> = conn
         .prepare(
-            "SELECT id, description, currency, date, split_mode FROM bills
+            "SELECT id, description, currency, date, split_mode, rev FROM bills
              WHERE splitter_id = ?1 ORDER BY date DESC, id DESC",
         )?
         .query_map([sid], |r| {
             Ok(Bill {
                 id: r.get(0)?,
+                rev: r.get(5)?,
                 description: r.get(1)?,
                 currency: r.get(2)?,
                 date: r.get(3)?,
@@ -999,7 +1082,20 @@ async fn get_state(State(st): State<AppState>, auth: Auth) -> ApiResult<Json<Sta
     }
 
     let summary = summarize(&base_currency, &persons, &methods, &rates, &bills);
-    Ok(Json(StateView { name, base_currency, persons, groups, methods, rates, bills, summary }))
+    Ok(Json(StateView {
+        id: sid,
+        name,
+        base_currency,
+        me: m.user.email,
+        owner: m.owner,
+        members,
+        persons,
+        groups,
+        methods,
+        rates,
+        bills,
+        summary,
+    }))
 }
 
 fn summarize(base: &str, persons: &[Person], methods: &[NamedSet], rates: &[Rate], bills: &[Bill]) -> Summary {

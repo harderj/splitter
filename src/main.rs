@@ -1,4 +1,5 @@
 mod api;
+mod auth;
 mod db;
 mod settle;
 
@@ -10,7 +11,21 @@ async fn main() {
     let addr = env::var("SPLITTER_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".into());
 
     let conn = db::open(&db_path).unwrap_or_else(|e| panic!("cannot open database {db_path}: {e}"));
-    let app = api::router(api::AppState::new(conn));
+
+    // `splitter adopt <email>`: give splitters without members (from before accounts) an owner.
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let [cmd, email] = args.as_slice()
+        && cmd == "adopt"
+    {
+        let n = db::adopt(&conn, email).unwrap_or_else(|e| panic!("cannot adopt splitters: {e}"));
+        println!("{email} now owns {n} splitter(s) that had no members.");
+        return;
+    } else if !args.is_empty() {
+        eprintln!("usage: splitter            run the server\n       splitter adopt EMAIL  give splitters without members an owner");
+        std::process::exit(2);
+    }
+
+    let app = api::router(api::AppState::new(conn, auth::Auth::from_env()));
 
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
@@ -18,7 +33,11 @@ async fn main() {
     println!("Splitter listening on http://{addr} (database: {db_path})");
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
         })
         .await
         .unwrap();
