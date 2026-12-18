@@ -1,3 +1,6 @@
 /target
 splitter.db*
 backup*
+
+# Prompt history (agents/) stays local: this repo is public
+/agents/
